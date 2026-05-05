@@ -1,0 +1,1 @@
+cd /home/azureuser/customer_support_chatbot && git add .
