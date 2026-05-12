@@ -1,7 +1,9 @@
 """
 Document loader supporting PDF, TXT, MD, and DOCX files.
+Improved chunking that preserves markdown headers and document structure.
 """
 import os
+import re
 from pathlib import Path
 from typing import List, Dict, Optional
 import PyPDF2
@@ -13,7 +15,7 @@ class DocumentLoader:
     
     SUPPORTED_EXTENSIONS = {'.pdf', '.txt', '.md', '.docx'}
     
-    def __init__(self, chunk_size: int = 512, chunk_overlap: int = 50):
+    def __init__(self, chunk_size: int = 1000, chunk_overlap: int = 200):
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
     
@@ -94,52 +96,161 @@ class DocumentLoader:
         paragraphs = [p.text for p in doc.paragraphs if p.text.strip()]
         return "\n".join(paragraphs)
     
-    def chunk_text(self, text: str, source: str = "") -> List[Dict]:
+    def _extract_headers(self, text: str) -> List[tuple]:
         """
-        Split text into overlapping chunks.
+        Extract markdown headers and their positions.
+        Returns list of (level, header_text, position) tuples.
+        """
+        headers = []
+        # Match markdown headers: # Header, ## Header, ### Header, etc.
+        pattern = r'^(#{1,6})\s+(.+)$'
+        for match in re.finditer(pattern, text, re.MULTILINE):
+            level = len(match.group(1))
+            header_text = match.group(2).strip()
+            position = match.start()
+            headers.append((level, header_text, position))
+        return headers
+    
+    def _split_by_headers(self, text: str) -> List[Dict]:
+        """
+        Split text into sections based on markdown headers.
+        Preserves header hierarchy in each section.
+        """
+        headers = self._extract_headers(text)
         
-        Returns list of dicts with: content, source, chunk_index
+        if not headers:
+            # No headers found, return as single section
+            return [{'content': text, 'header_context': ''}]
+        
+        sections = []
+        for i, (level, header_text, position) in enumerate(headers):
+            # Determine section boundaries
+            start = position
+            end = headers[i + 1][2] if i + 1 < len(headers) else len(text)
+            
+            # Extract section content
+            section_content = text[start:end].strip()
+            
+            # Build header context (breadcrumb of parent headers)
+            header_context = self._build_header_context(headers, i)
+            
+            sections.append({
+                'content': section_content,
+                'header_context': header_context,
+                'header_level': level,
+                'header_text': header_text
+            })
+        
+        return sections
+    
+    def _build_header_context(self, headers: List[tuple], current_idx: int) -> str:
+        """
+        Build header context (breadcrumb) for a section.
+        Includes parent headers based on hierarchy.
+        """
+        current_level, current_text, _ = headers[current_idx]
+        context_parts = [current_text]
+        
+        # Look backwards for parent headers (lower level numbers = higher hierarchy)
+        for i in range(current_idx - 1, -1, -1):
+            level, text, _ = headers[i]
+            if level < current_level:
+                context_parts.insert(0, text)
+                current_level = level
+                if level == 1:  # Reached top level
+                    break
+        
+        return ' > '.join(context_parts) if len(context_parts) > 1 else context_parts[0]
+    
+    def _chunk_section(self, section: Dict, source: str, chunk_index: int) -> tuple:
+        """
+        Chunk a single section while preserving header context.
+        Returns (chunks, next_chunk_index).
         """
         chunks = []
+        content = section['content']
+        header_context = section.get('header_context', '')
         
-        # Simple sentence-aware chunking
-        sentences = text.replace('\n', ' ').split('. ')
+        # If section fits in one chunk, use it as-is
+        if len(content) <= self.chunk_size:
+            chunks.append({
+                'content': content,
+                'source': source,
+                'chunk_index': chunk_index,
+                'header_context': header_context
+            })
+            return chunks, chunk_index + 1
+        
+        # Split section into smaller chunks
+        paragraphs = content.split('\n\n')
         current_chunk = ""
-        chunk_index = 0
         
-        for sentence in sentences:
-            sentence = sentence.strip()
-            if not sentence:
+        for paragraph in paragraphs:
+            paragraph = paragraph.strip()
+            if not paragraph:
                 continue
             
-            # Add period back if removed
-            if not sentence.endswith('.'):
-                sentence += '.'
-            
-            # Check if adding this sentence exceeds chunk size
-            if len(current_chunk) + len(sentence) + 1 > self.chunk_size:
+            # Check if adding this paragraph exceeds chunk size
+            if len(current_chunk) + len(paragraph) + 2 > self.chunk_size:
                 if current_chunk:
+                    # Save current chunk with header context prepended
+                    chunk_content = current_chunk.strip()
+                    if header_context and not chunk_content.startswith('#'):
+                        chunk_content = f"Context: {header_context}\n\n{chunk_content}"
+                    
                     chunks.append({
-                        'content': current_chunk.strip(),
+                        'content': chunk_content,
                         'source': source,
-                        'chunk_index': chunk_index
+                        'chunk_index': chunk_index,
+                        'header_context': header_context
                     })
                     chunk_index += 1
-                    # Keep overlap
-                    words = current_chunk.split()
-                    overlap_words = words[-self.chunk_overlap:] if len(words) > self.chunk_overlap else words
-                    current_chunk = ' '.join(overlap_words) + ' ' + sentence
+                    
+                    # Keep overlap from previous chunk
+                    overlap_text = self._get_overlap_text(current_chunk)
+                    current_chunk = overlap_text + '\n\n' + paragraph if overlap_text else paragraph
                 else:
-                    current_chunk = sentence
+                    current_chunk = paragraph
             else:
-                current_chunk += ' ' + sentence if current_chunk else sentence
+                current_chunk += '\n\n' + paragraph if current_chunk else paragraph
         
-        # Add remaining text
+        # Add remaining content
         if current_chunk.strip():
+            chunk_content = current_chunk.strip()
+            if header_context and not chunk_content.startswith('#'):
+                chunk_content = f"Context: {header_context}\n\n{chunk_content}"
+            
             chunks.append({
-                'content': current_chunk.strip(),
+                'content': chunk_content,
                 'source': source,
-                'chunk_index': chunk_index
+                'chunk_index': chunk_index,
+                'header_context': header_context
             })
+            chunk_index += 1
+        
+        return chunks, chunk_index
+    
+    def _get_overlap_text(self, text: str) -> str:
+        """Get overlap text from the end of a chunk."""
+        words = text.split()
+        if len(words) <= self.chunk_overlap:
+            return text
+        return ' '.join(words[-self.chunk_overlap:])
+    
+    def chunk_text(self, text: str, source: str = "") -> List[Dict]:
+        """
+        Split text into overlapping chunks while preserving markdown structure.
+        
+        Returns list of dicts with: content, source, chunk_index, header_context
+        """
+        chunks = []
+        chunk_index = 0
+        
+        # First, split by headers to preserve structure
+        sections = self._split_by_headers(text)
+        
+        for section in sections:
+            section_chunks, chunk_index = self._chunk_section(section, source, chunk_index)
+            chunks.extend(section_chunks)
         
         return chunks

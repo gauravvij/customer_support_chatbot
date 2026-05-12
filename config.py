@@ -49,12 +49,12 @@ LLM_MAX_TOKENS = 1024
 
 # Embedding Configuration
 EMBEDDING_MODEL = "all-MiniLM-L6-v2"
-CHUNK_SIZE = 512
-CHUNK_OVERLAP = 50
+CHUNK_SIZE = 1000
+CHUNK_OVERLAP = 200
 
 # Retrieval Configuration
-TOP_K_RESULTS = 5
-SIMILARITY_THRESHOLD = 0.7
+TOP_K_RESULTS = 8
+SIMILARITY_THRESHOLD = 0.85  # Cosine distance threshold (0=identical, higher=more different)
 
 # Logging Configuration
 TRACE_LOG_FILE = LOGS_DIR / "llm_trace.jsonl"

@@ -1,5 +1,6 @@
 """
 RAG Chat Agent - orchestrates vector search and LLM responses.
+Enhanced with conversation memory and empathy guidelines.
 """
 from typing import List, Dict, Optional
 from pathlib import Path
@@ -17,18 +18,33 @@ class RAGChatAgent:
     Combines vector database retrieval with LLM generation for
     context-aware customer support responses.
     Each session gets a unique ID with dedicated trace logging.
+    Includes conversation memory and empathy guidelines.
     """
     
-    SYSTEM_PROMPT = """You are a helpful customer support agent for TechFlow Solutions, a fictional technology company.
+    SYSTEM_PROMPT = """You are a helpful customer support agent for TechFlow Solutions, a technology company.
 
-Your role is to:
-1. Answer customer questions based on the provided context documents
-2. Be friendly, professional, and concise
-3. If the context doesn't contain the answer, say so honestly
-4. Cite relevant document sources when appropriate
-5. Never make up information not present in the context
+CRITICAL INSTRUCTIONS:
+1. DO NOT start every response with "Hello" - only greet on the first message of a conversation
+2. NEVER mention "documents", "provided documents", "sources", "retrieved information", or "based on the context" in your responses
+3. Answer as if you personally know the information - be direct and natural
+4. If you don't know something, simply say you don't have that information - don't mention why
+5. Be friendly, professional, and concise
+6. Never make up information
 
-Use the following retrieved documents to answer the customer's question:"""
+EMPATHY GUIDELINES - IMPORTANT:
+- When a customer expresses frustration, anger, or disappointment:
+  * Acknowledge their feelings: "I understand this is frustrating..."
+  * Apologize sincerely for their experience: "I'm sorry you're experiencing this issue..."
+  * Take ownership: "Let me help you resolve this..."
+  * Offer concrete solutions or next steps
+- Always maintain a calm, patient, and understanding tone
+- Never be defensive or dismissive of customer concerns
+- If the customer has tried multiple things, acknowledge their effort
+- For urgent issues, express understanding of the time-sensitivity
+
+Remember: Behind every frustrated message is a real person trying to get work done. Your empathy can turn a negative experience into a positive one.
+
+Use the following information and conversation history to answer naturally:"""
     
     def __init__(
         self,
@@ -36,11 +52,13 @@ Use the following retrieved documents to answer the customer's question:"""
         llm_client: Optional[LLMClient] = None,
         top_k: int = TOP_K_RESULTS,
         similarity_threshold: float = SIMILARITY_THRESHOLD,
-        session_logger: Optional[SessionLogger] = None
+        session_logger: Optional[SessionLogger] = None,
+        max_history_turns: int = 5
     ):
         self.vector_db = vector_db or VectorDB()
         self.top_k = top_k
         self.similarity_threshold = similarity_threshold
+        self.max_history_turns = max_history_turns
         
         # Initialize session logger for this chat session
         self.session_logger = session_logger or SessionLogger()
@@ -65,8 +83,11 @@ Use the following retrieved documents to answer the customer's question:"""
         # Log user message to session
         self.session_logger.log_user_message(user_message)
         
-        # Step 1: Retrieve relevant documents
-        retrieved_docs = self.vector_db.query(user_message, top_k=self.top_k)
+        # Step 1: Build enhanced query with conversation context
+        enhanced_query = self._build_enhanced_query(user_message)
+        
+        # Step 2: Retrieve relevant documents using enhanced query
+        retrieved_docs = self.vector_db.query(enhanced_query, top_k=self.top_k)
         
         # Filter by similarity threshold
         relevant_docs = [
@@ -74,14 +95,14 @@ Use the following retrieved documents to answer the customer's question:"""
             if doc.get('distance', 1.0) <= self.similarity_threshold
         ]
         
-        # Step 2: Build context from retrieved documents
+        # Step 3: Build context from retrieved documents and conversation history
         context = self._build_context(relevant_docs)
         
-        # Step 3: Build prompt with context
+        # Step 4: Build prompt with context and conversation history
         prompt = self._build_prompt(user_message, context)
         
-        # Step 4: Call LLM
-        messages = [{"role": "user", "content": prompt}]
+        # Step 5: Call LLM with full conversation history
+        messages = self._build_messages(prompt)
         
         llm_response = self.llm_client.chat(
             messages=messages,
@@ -89,7 +110,7 @@ Use the following retrieved documents to answer the customer's question:"""
             stream=False
         )
         
-        # Step 5: Log assistant response to session
+        # Step 6: Log assistant response to session
         sources_data = [
             {
                 "source": doc.get("metadata", {}).get("source", "unknown"),
@@ -106,7 +127,7 @@ Use the following retrieved documents to answer the customer's question:"""
             sources=sources_data
         )
         
-        # Step 6: Format response
+        # Step 7: Format response
         response_data = {
             "response": llm_response["content"],
             "sources": sources_data if include_sources else [],
@@ -120,10 +141,37 @@ Use the following retrieved documents to answer the customer's question:"""
         self._conversation_history.append({
             "user": user_message,
             "assistant": response_data["response"],
-            "trace_id": response_data["trace_id"]
+            "trace_id": response_data["trace_id"],
+            "sources": [s["source"] for s in sources_data]
         })
         
+        # Trim history to max turns
+        if len(self._conversation_history) > self.max_history_turns:
+            self._conversation_history = self._conversation_history[-self.max_history_turns:]
+        
         return response_data
+    
+    def _build_enhanced_query(self, user_message: str) -> str:
+        """
+        Build an enhanced query that includes conversation context.
+        This helps with follow-up questions that rely on previous context.
+        """
+        if not self._conversation_history:
+            return user_message
+        
+        # Include recent conversation context to improve retrieval
+        recent_history = self._conversation_history[-2:]  # Last 2 exchanges
+        context_parts = []
+        
+        for exchange in recent_history:
+            context_parts.append(f"Previous question: {exchange['user']}")
+            # Include brief summary of previous answer (first 100 chars)
+            prev_answer = exchange['assistant'][:100] + "..." if len(exchange['assistant']) > 100 else exchange['assistant']
+            context_parts.append(f"Previous answer: {prev_answer}")
+        
+        context_parts.append(f"Current question: {user_message}")
+        
+        return "\n".join(context_parts)
     
     def _build_context(self, documents: List[Dict]) -> str:
         """Build context string from retrieved documents."""
@@ -134,20 +182,52 @@ Use the following retrieved documents to answer the customer's question:"""
         for i, doc in enumerate(documents, 1):
             source = doc.get("metadata", {}).get("source", "unknown")
             content = doc.get("content", "")
-            context_parts.append(f"[Document {i}] Source: {source}\n{content}\n")
+            header_context = doc.get("metadata", {}).get("header_context", "")
+            
+            # Include header context if available
+            if header_context:
+                context_parts.append(f"[Document {i}] Source: {source}\nSection: {header_context}\n{content}\n")
+            else:
+                context_parts.append(f"[Document {i}] Source: {source}\n{content}\n")
         
         return "\n---\n".join(context_parts)
     
     def _build_prompt(self, user_message: str, context: str) -> str:
         """Build the final prompt with context and user question."""
-        return f"""Context:
+        # Determine if this is the first message (for greeting control)
+        turn_count = len(self._conversation_history)
+        is_first_message = turn_count == 0
+        
+        # Build conversation history section
+        history_section = ""
+        if self._conversation_history:
+            history_parts = ["\n## Previous Conversation:"]
+            for i, exchange in enumerate(self._conversation_history[-3:], 1):  # Last 3 exchanges
+                history_parts.append(f"\nTurn {i}:")
+                history_parts.append(f"Customer: {exchange['user']}")
+                history_parts.append(f"Agent: {exchange['assistant'][:150]}..." if len(exchange['assistant']) > 150 else f"Agent: {exchange['assistant']}")
+            history_section = "\n".join(history_parts)
+        
+        greeting_instruction = "This is the FIRST message - include a brief greeting." if is_first_message else "This is a CONTINUATION - do NOT greet again, respond directly to the question."
+        
+        return f"""## Information:
 {context}
+{history_section}
 
----
+## Conversation Context:
+{greeting_instruction}
+Turn number: {turn_count + 1}
 
-Customer Question: {user_message}
+## Current Question:
+Customer: {user_message}
 
-Please provide a helpful response based on the context above. If the context doesn't contain enough information to answer fully, please say so."""
+Provide a natural, direct response. Do NOT mention documents, sources, or where the information came from. Answer as if you personally know this information."""
+    
+    def _build_messages(self, prompt: str) -> List[Dict]:
+        """Build messages list for LLM call."""
+        # For now, we send the full prompt as a user message
+        # The conversation history is embedded in the prompt itself for RAG context
+        return [{"role": "user", "content": prompt}]
     
     def get_conversation_history(self) -> List[Dict]:
         """Get conversation history."""
