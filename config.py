@@ -14,12 +14,14 @@ DATA_DIR = PROJECT_ROOT / "data"
 CHROMA_DB_PATH = DATA_DIR / "chroma_db"
 LOGS_DIR = PROJECT_ROOT / "logs"
 SAMPLE_DATA_DIR = DATA_DIR / "sample"
+CHATS_DIR = DATA_DIR / "chats"
 
 # Ensure directories exist
 DATA_DIR.mkdir(exist_ok=True)
 CHROMA_DB_PATH.mkdir(exist_ok=True)
 LOGS_DIR.mkdir(exist_ok=True)
 SAMPLE_DATA_DIR.mkdir(exist_ok=True)
+CHATS_DIR.mkdir(exist_ok=True)
 
 # OpenRouter Configuration
 def _load_openrouter_key():
@@ -43,7 +45,8 @@ OPENROUTER_API_KEY = _load_openrouter_key()
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 
 # Model Configuration
-LLM_MODEL = "google/gemini-3.1-flash-lite-preview"
+# deepseek/deepseek-chat-v3-0324 is "DeepSeek V4 Flash" on OpenRouter
+LLM_MODEL = "deepseek/deepseek-chat-v3-0324"
 LLM_TEMPERATURE = 0.7
 LLM_MAX_TOKENS = 1024
 

@@ -6,3 +6,4 @@ python-docx>=0.8.11
 click>=8.1.0
 tiktoken>=0.5.2
 python-dotenv>=1.0.0
+flask>=3.0.0
